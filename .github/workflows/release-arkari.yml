@@ -20,8 +20,8 @@ env:
 
 jobs:
   build-windows-x64:
-    name: Windows x64
-    runs-on: windows-latest
+    name: Windows x64 (windows-2022 / VS 2022)
+    runs-on: windows-2022
     timeout-minutes: 240
     steps:
       - name: Checkout repository
@@ -130,7 +130,7 @@ jobs:
           $obj = Join-Path $smokeDir "smoke.obj"
           $exe = Join-Path $smokeDir "smoke.exe"
 
-          & $clangCl /std:c++17 /O2 /EHsc /c @obfFlags $src /Fo:$obj
+          & $clangCl /std:c++17 /O2 /EHsc /D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH /c @obfFlags $src /Fo:$obj
           if ($LASTEXITCODE -ne 0) { throw "Obfuscated compilation failed" }
 
           & $clangCl /EHsc $obj /Fe:$exe
@@ -140,7 +140,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Obfuscated binary execution failed" }
 
           $plainExe = Join-Path $smokeDir "smoke_plain.exe"
-          & $clangCl /std:c++17 /O2 /EHsc $src /Fe:$plainExe
+          & $clangCl /std:c++17 /O2 /EHsc /D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH $src /Fe:$plainExe
           if ($LASTEXITCODE -ne 0) { throw "Baseline compilation failed" }
           $plainOut = & $plainExe
           if ($LASTEXITCODE -ne 0) { throw "Baseline execution failed" }
