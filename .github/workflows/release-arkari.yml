@@ -2,6 +2,19 @@ name: Release Arkari Prebuilt Toolchains
 
 on:
   workflow_dispatch:
+    inputs:
+      build_windows:
+        description: 'Build Windows x64 toolchain'
+        type: boolean
+        default: true
+      build_linux_x64:
+        description: 'Build Linux x64 toolchain (ubuntu-22.04)'
+        type: boolean
+        default: true
+      build_linux_aarch64:
+        description: 'Build Linux aarch64 toolchain (ubuntu-22.04-arm)'
+        type: boolean
+        default: true
   push:
     tags:
       - 'v*'
@@ -17,10 +30,12 @@ concurrency:
 
 env:
   ARKARI_VERSION: "20.1.8"
+  SCCACHE_GHA_ENABLED: "true"
 
 jobs:
   build-windows-x64:
     name: Windows x64 (windows-2022 / VS 2022)
+    if: github.event_name != 'workflow_dispatch' || inputs.build_windows
     runs-on: windows-2022
     timeout-minutes: 240
     steps:
@@ -32,15 +47,47 @@ jobs:
         with:
           arch: x64
 
-      - name: Ensure Ninja is available
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Prepare toolchain (Ninja / clang-cl / lld-link)
         shell: pwsh
         run: |
           if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
             choco install ninja -y --no-progress
           }
+          $vsLlvmCandidates = @(
+            $env:llvmX64,
+            "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin",
+            "C:\Program Files\LLVM\bin"
+          ) | Where-Object { $_ -and (Test-Path $_) }
+          foreach ($dir in $vsLlvmCandidates) {
+            if ((Test-Path (Join-Path $dir "clang-cl.exe")) -and (Test-Path (Join-Path $dir "lld-link.exe"))) {
+              $env:Path = "$dir;$env:Path"
+              Add-Content -Path $env:GITHUB_PATH -Value $dir
+              Write-Host "Added LLVM host toolchain to PATH: $dir"
+              break
+            }
+          }
           cmake --version
           ninja --version
-          cl 2>&1 | Select-Object -First 1
+          sccache --version
+          $hasClangCl = [bool](Get-Command clang-cl.exe -ErrorAction SilentlyContinue)
+          $hasLldLink = [bool](Get-Command lld-link.exe -ErrorAction SilentlyContinue)
+          if ($hasClangCl -and $hasLldLink) {
+            Add-Content -Path $env:GITHUB_ENV -Value "HOST_CC=clang-cl"
+            Add-Content -Path $env:GITHUB_ENV -Value "HOST_CXX=clang-cl"
+            Add-Content -Path $env:GITHUB_ENV -Value "USE_LLD=ON"
+            Write-Host "Using host compiler: clang-cl + lld-link"
+            clang-cl.exe --version
+            lld-link.exe --version
+          } else {
+            Add-Content -Path $env:GITHUB_ENV -Value "HOST_CC=cl"
+            Add-Content -Path $env:GITHUB_ENV -Value "HOST_CXX=cl"
+            Add-Content -Path $env:GITHUB_ENV -Value "USE_LLD=OFF"
+            Write-Host "Fallback to host compiler: cl + link"
+            cl 2>&1 | Select-Object -First 1
+          }
 
       - name: Configure Arkari (minimal Clang)
         shell: pwsh
@@ -49,8 +96,11 @@ jobs:
           cmake -S llvm -B build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_INSTALL_PREFIX="$installDir" `
-            -DCMAKE_C_COMPILER=cl `
-            -DCMAKE_CXX_COMPILER=cl `
+            -DCMAKE_C_COMPILER="$env:HOST_CC" `
+            -DCMAKE_CXX_COMPILER="$env:HOST_CXX" `
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache `
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache `
+            -DLLVM_ENABLE_LLD="$env:USE_LLD" `
             -DLLVM_ENABLE_PROJECTS=clang `
             -DLLVM_TARGETS_TO_BUILD=X86 `
             -DLLVM_ENABLE_DIA_SDK=OFF `
@@ -59,16 +109,22 @@ jobs:
             -DLLVM_INCLUDE_BENCHMARKS=OFF `
             -DLLVM_INCLUDE_EXAMPLES=OFF `
             -DLLVM_INCLUDE_DOCS=OFF `
+            -DLLVM_ENABLE_BINDINGS=OFF `
+            -DLLVM_ENABLE_TERMINFO=OFF `
+            -DLLVM_ENABLE_LIBEDIT=OFF `
+            -DLLVM_ENABLE_CURSES=OFF `
             -DLLVM_ENABLE_ZLIB=OFF `
             -DLLVM_ENABLE_ZSTD=OFF `
             -DLLVM_ENABLE_LIBXML2=OFF `
             -DCLANG_ENABLE_ARCMT=OFF `
+            -DCLANG_ENABLE_OBJC_REWRITER=OFF `
             -DCLANG_ENABLE_STATIC_ANALYZER=OFF
 
       - name: Build and install clang
         shell: pwsh
         run: |
           cmake --build build --target install-clang install-clang-resource-headers
+          sccache --show-stats
 
       - name: Verify clang-cl and run obfuscation smoke test
         shell: pwsh
@@ -179,6 +235,7 @@ jobs:
 
   build-linux-x64:
     name: Linux x64 (ubuntu-22.04 / glibc 2.35)
+    if: github.event_name != 'workflow_dispatch' || inputs.build_linux_x64
     runs-on: ubuntu-22.04
     timeout-minutes: 240
     steps:
@@ -188,14 +245,26 @@ jobs:
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
           df -h
 
+      - name: Install build dependencies (lld)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld
+          ld.lld --version
+
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
 
       - name: Configure Arkari (minimal Clang)
         run: |
           cmake -S llvm -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX="$PWD/install" \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -DLLVM_ENABLE_LLD=ON \
             -DLLVM_ENABLE_PROJECTS=clang \
             -DLLVM_TARGETS_TO_BUILD=X86 \
             -DLLVM_PARALLEL_LINK_JOBS=2 \
@@ -203,15 +272,21 @@ jobs:
             -DLLVM_INCLUDE_BENCHMARKS=OFF \
             -DLLVM_INCLUDE_EXAMPLES=OFF \
             -DLLVM_INCLUDE_DOCS=OFF \
+            -DLLVM_ENABLE_BINDINGS=OFF \
+            -DLLVM_ENABLE_TERMINFO=OFF \
+            -DLLVM_ENABLE_LIBEDIT=OFF \
+            -DLLVM_ENABLE_CURSES=OFF \
             -DLLVM_ENABLE_ZLIB=OFF \
             -DLLVM_ENABLE_ZSTD=OFF \
             -DLLVM_ENABLE_LIBXML2=OFF \
             -DCLANG_ENABLE_ARCMT=OFF \
+            -DCLANG_ENABLE_OBJC_REWRITER=OFF \
             -DCLANG_ENABLE_STATIC_ANALYZER=OFF
 
       - name: Build and install clang
         run: |
           cmake --build build --target install-clang install-clang-resource-headers
+          sccache --show-stats
 
       - name: Verify symlinks and run obfuscation smoke test
         run: |
@@ -301,6 +376,7 @@ jobs:
 
   build-linux-aarch64:
     name: Linux aarch64 (ubuntu-22.04-arm / glibc 2.35)
+    if: github.event_name != 'workflow_dispatch' || inputs.build_linux_aarch64
     runs-on: ubuntu-22.04-arm
     timeout-minutes: 300
     steps:
@@ -314,19 +390,26 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build python3 binutils
+            build-essential cmake ninja-build python3 binutils lld
           g++ --version
           cmake --version
           ninja --version
+          ld.lld --version
 
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
 
       - name: Configure Arkari (minimal Clang)
         run: |
           cmake -S llvm -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX="$PWD/install" \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -DLLVM_ENABLE_LLD=ON \
             -DLLVM_ENABLE_PROJECTS=clang \
             -DLLVM_TARGETS_TO_BUILD=AArch64 \
             -DLLVM_PARALLEL_LINK_JOBS=1 \
@@ -334,15 +417,21 @@ jobs:
             -DLLVM_INCLUDE_BENCHMARKS=OFF \
             -DLLVM_INCLUDE_EXAMPLES=OFF \
             -DLLVM_INCLUDE_DOCS=OFF \
+            -DLLVM_ENABLE_BINDINGS=OFF \
+            -DLLVM_ENABLE_TERMINFO=OFF \
+            -DLLVM_ENABLE_LIBEDIT=OFF \
+            -DLLVM_ENABLE_CURSES=OFF \
             -DLLVM_ENABLE_ZLIB=OFF \
             -DLLVM_ENABLE_ZSTD=OFF \
             -DLLVM_ENABLE_LIBXML2=OFF \
             -DCLANG_ENABLE_ARCMT=OFF \
+            -DCLANG_ENABLE_OBJC_REWRITER=OFF \
             -DCLANG_ENABLE_STATIC_ANALYZER=OFF
 
       - name: Build and install clang
         run: |
           cmake --build build --target install-clang install-clang-resource-headers
+          sccache --show-stats
 
       - name: Verify symlinks and run obfuscation smoke test
         run: |
@@ -433,6 +522,7 @@ jobs:
   publish:
     name: Publish checksums and release
     needs: [build-windows-x64, build-linux-x64, build-linux-aarch64]
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && (needs.build-windows-x64.result == 'success' || needs.build-linux-x64.result == 'success' || needs.build-linux-aarch64.result == 'success') }}
     runs-on: ubuntu-22.04
     steps:
       - name: Download all build artifacts
@@ -444,8 +534,14 @@ jobs:
       - name: Generate SHA256SUMS.txt
         working-directory: dist
         run: |
+          shopt -s nullglob
           ls -lh
-          sha256sum *.zip *.tar.gz > SHA256SUMS.txt
+          files=(*.zip *.tar.gz)
+          if [[ ${#files[@]} -eq 0 ]]; then
+            echo "No release archives found in dist/" >&2
+            exit 1
+          fi
+          sha256sum "${files[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Upload combined release bundle artifact
