@@ -665,10 +665,11 @@ void CryptoUtils::populate_pool() {
 
 void CryptoUtils::prng_seed() {
 #ifdef _WIN32
-  std::mt19937 mt(std::chrono::system_clock::now().time_since_epoch().count());
-  for (size_t i = 0; i < 4; i++)
-  {
-    ((int*)key)[i] = mt();
+  std::mt19937 mt(static_cast<std::mt19937::result_type>(
+      std::chrono::system_clock::now().time_since_epoch().count()));
+  for (size_t i = 0; i < 4; i++) {
+    uint32_t word = mt();
+    memcpy(key + i * sizeof(word), &word, sizeof(word));
   }
   memset(ctr, 0, 16);
 

@@ -8,7 +8,11 @@
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 #include "llvm/IR/Module.h"
 
+#include <algorithm>
+#include <cstdint>
+#include <map>
 #include <random>
+#include <vector>
 
 #define DEBUG_TYPE "icall"
 
@@ -52,7 +56,7 @@ struct IndirectCall : public FunctionPass {
       }
     }
 
-    long seed = RandomEngine.get_uint32_t();
+    uint32_t seed = RandomEngine.get_uint32_t();
     std::default_random_engine e(seed);
     std::shuffle(Callees.begin(), Callees.end(), e);
     unsigned N = 0;
@@ -246,7 +250,6 @@ struct IndirectCall : public FunctionPass {
       CallBase *CB = CI;
 
       Function *Callee = CB->getCalledFunction();
-      FunctionType *FTy = Callee->getFunctionType();
       IRBuilder<> IRB(CB);
 
       Value *Idx = ConstantInt::get(intType, CalleeNumbering[CB->getCalledFunction()]);
@@ -287,7 +290,7 @@ struct IndirectCall : public FunctionPass {
       Value *DestAddr = IRB.CreateGEP(Type::getInt8Ty(Ctx),
           EncDestAddr, DecKey);
 
-      Value *FnPtr = IRB.CreateBitCast(DestAddr, FTy->getPointerTo());
+      Value *FnPtr = IRB.CreateBitCast(DestAddr, PointerType::getUnqual(Ctx));
       FnPtr->setName("Call_" + Callee->getName());
       CB->setCalledOperand(FnPtr);
     }

@@ -1,0 +1,467 @@
+name: Release Arkari Prebuilt Toolchains
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+      - 'llvm-*'
+      - 'arkari-*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-arkari-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  ARKARI_VERSION: "20.1.8"
+
+jobs:
+  build-windows-x64:
+    name: Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 240
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Ensure Ninja is available
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress
+          }
+          cmake --version
+          ninja --version
+          cl 2>&1 | Select-Object -First 1
+
+      - name: Configure Arkari (minimal Clang)
+        shell: pwsh
+        run: |
+          $installDir = Join-Path $PWD "install"
+          cmake -S llvm -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_INSTALL_PREFIX="$installDir" `
+            -DCMAKE_C_COMPILER=cl `
+            -DCMAKE_CXX_COMPILER=cl `
+            -DLLVM_ENABLE_PROJECTS=clang `
+            -DLLVM_TARGETS_TO_BUILD=X86 `
+            -DLLVM_ENABLE_DIA_SDK=OFF `
+            -DLLVM_PARALLEL_LINK_JOBS=2 `
+            -DLLVM_INCLUDE_TESTS=OFF `
+            -DLLVM_INCLUDE_BENCHMARKS=OFF `
+            -DLLVM_INCLUDE_EXAMPLES=OFF `
+            -DLLVM_INCLUDE_DOCS=OFF `
+            -DLLVM_ENABLE_ZLIB=OFF `
+            -DLLVM_ENABLE_ZSTD=OFF `
+            -DLLVM_ENABLE_LIBXML2=OFF `
+            -DCLANG_ENABLE_ARCMT=OFF `
+            -DCLANG_ENABLE_STATIC_ANALYZER=OFF
+
+      - name: Build and install clang
+        shell: pwsh
+        run: |
+          cmake --build build --target install-clang install-clang-resource-headers
+
+      - name: Verify clang-cl and run obfuscation smoke test
+        shell: pwsh
+        run: |
+          $clangCl = Join-Path $PWD "install\bin\clang-cl.exe"
+          if (-not (Test-Path $clangCl)) {
+            throw "Missing clang-cl.exe at $clangCl"
+          }
+          & $clangCl --version
+
+          $smokeDir = Join-Path $PWD "smoke"
+          New-Item -ItemType Directory -Force -Path $smokeDir | Out-Null
+          $src = Join-Path $smokeDir "smoke.cpp"
+          @'
+          #include <cstdint>
+          #include <iostream>
+
+          __declspec(noinline) int helper(int x, int mode) {
+            int acc = 0x1357;
+            for (int i = 0; i < 16; ++i) {
+              if (((x + i) ^ mode) & 1) {
+                acc += (x * 3 + i) ^ 0x42;
+              } else {
+                acc -= (i * 5 + mode);
+              }
+            }
+            return acc;
+          }
+
+          __declspec(noinline) int compute(int n) {
+            int total = 0;
+            for (int i = 0; i < n; ++i) {
+              switch (i % 3) {
+                case 0: total += helper(i, 1); break;
+                case 1: total ^= helper(i + 2, 2); break;
+                default: total += helper(i + 4, 3); break;
+              }
+            }
+            return total;
+          }
+
+          int main() {
+            volatile int n = 8;
+            int result = compute(n);
+            std::cout << result << "\n";
+            return result == 0 ? 1 : 0;
+          }
+          '@ | Set-Content -Path $src -Encoding UTF8
+
+          $obfFlags = @(
+            "/clang:-mllvm", "/clang:-irobf",
+            "/clang:-mllvm", "/clang:-irobf-cff",
+            "/clang:-mllvm", "/clang:-irobf-indbr",
+            "/clang:-mllvm", "/clang:-irobf-icall",
+            "/clang:-mllvm", "/clang:-irobf-indgv",
+            "/clang:-mllvm", "/clang:-irobf-cie"
+          )
+
+          $obj = Join-Path $smokeDir "smoke.obj"
+          $exe = Join-Path $smokeDir "smoke.exe"
+
+          & $clangCl /std:c++17 /O2 /EHsc /c @obfFlags $src /Fo:$obj
+          if ($LASTEXITCODE -ne 0) { throw "Obfuscated compilation failed" }
+
+          & $clangCl /EHsc $obj /Fe:$exe
+          if ($LASTEXITCODE -ne 0) { throw "Linking smoke executable failed" }
+
+          $obfOut = & $exe
+          if ($LASTEXITCODE -ne 0) { throw "Obfuscated binary execution failed" }
+
+          $plainExe = Join-Path $smokeDir "smoke_plain.exe"
+          & $clangCl /std:c++17 /O2 /EHsc $src /Fe:$plainExe
+          if ($LASTEXITCODE -ne 0) { throw "Baseline compilation failed" }
+          $plainOut = & $plainExe
+          if ($LASTEXITCODE -ne 0) { throw "Baseline execution failed" }
+
+          if ($obfOut -ne $plainOut) {
+            throw "Output mismatch: obfuscated=$obfOut vs baseline=$plainOut"
+          }
+          Write-Host "Smoke output verified: $obfOut"
+
+          $disasm = dumpbin /DISASM $obj
+          if ($LASTEXITCODE -ne 0) { throw "dumpbin failed" }
+          if (-not ($disasm | Select-String -Pattern "\bjmp\s+(?:r(?:ax|bx|cx|dx|si|di|bp|sp|ip|8|9|1[0-5])|e(?:ax|bx|cx|dx|si|di|bp|sp))\b" -Quiet)) {
+            throw "Disassembly gate failed: no indirect register jmp found in smoke.obj"
+          }
+          Write-Host "Disassembly gate passed (found indirect jmp <reg>)."
+
+      - name: Package toolchain archive
+        shell: pwsh
+        run: |
+          $archive = Join-Path $PWD "arkari-llvm-${env:ARKARI_VERSION}-win-x64.zip"
+          Push-Location install
+          try {
+            7z a -tzip -mx=5 $archive bin lib
+            if ($LASTEXITCODE -ne 0) { throw "7z packaging failed" }
+          } finally {
+            Pop-Location
+          }
+          Get-Item $archive | Select-Object Name, Length
+
+      - name: Upload Windows x64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: arkari-llvm-${{ env.ARKARI_VERSION }}-win-x64
+          path: arkari-llvm-${{ env.ARKARI_VERSION }}-win-x64.zip
+          if-no-files-found: error
+
+  build-linux-x64:
+    name: Linux x64 (ubuntu-22.04 / glibc 2.35)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    steps:
+      - name: Check and reclaim disk space
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure Arkari (minimal Clang)
+        run: |
+          cmake -S llvm -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PWD/install" \
+            -DLLVM_ENABLE_PROJECTS=clang \
+            -DLLVM_TARGETS_TO_BUILD=X86 \
+            -DLLVM_PARALLEL_LINK_JOBS=2 \
+            -DLLVM_INCLUDE_TESTS=OFF \
+            -DLLVM_INCLUDE_BENCHMARKS=OFF \
+            -DLLVM_INCLUDE_EXAMPLES=OFF \
+            -DLLVM_INCLUDE_DOCS=OFF \
+            -DLLVM_ENABLE_ZLIB=OFF \
+            -DLLVM_ENABLE_ZSTD=OFF \
+            -DLLVM_ENABLE_LIBXML2=OFF \
+            -DCLANG_ENABLE_ARCMT=OFF \
+            -DCLANG_ENABLE_STATIC_ANALYZER=OFF
+
+      - name: Build and install clang
+        run: |
+          cmake --build build --target install-clang install-clang-resource-headers
+
+      - name: Verify symlinks and run obfuscation smoke test
+        run: |
+          ls -la install/bin/clang*
+          test -L install/bin/clang
+          test -L install/bin/clang++
+          ./install/bin/clang++ --version
+
+          mkdir -p smoke
+          cat <<'EOF' > smoke/smoke.cpp
+          #include <cstdint>
+          #include <iostream>
+
+          __attribute__((noinline)) int helper(int x, int mode) {
+            int acc = 0x1357;
+            for (int i = 0; i < 16; ++i) {
+              if (((x + i) ^ mode) & 1) {
+                acc += (x * 3 + i) ^ 0x42;
+              } else {
+                acc -= (i * 5 + mode);
+              }
+            }
+            return acc;
+          }
+
+          __attribute__((noinline)) int compute(int n) {
+            int total = 0;
+            for (int i = 0; i < n; ++i) {
+              switch (i % 3) {
+                case 0: total += helper(i, 1); break;
+                case 1: total ^= helper(i + 2, 2); break;
+                default: total += helper(i + 4, 3); break;
+              }
+            }
+            return total;
+          }
+
+          int main() {
+            volatile int n = 8;
+            int result = compute(n);
+            std::cout << result << "\n";
+            return result == 0 ? 1 : 0;
+          }
+          EOF
+
+          OBF_FLAGS=(
+            -mllvm -irobf
+            -mllvm -irobf-cff
+            -mllvm -irobf-indbr
+            -mllvm -irobf-icall
+            -mllvm -irobf-indgv
+            -mllvm -irobf-cie
+          )
+
+          ./install/bin/clang++ -std=c++17 -O2 "${OBF_FLAGS[@]}" -c smoke/smoke.cpp -o smoke/smoke.o
+          ./install/bin/clang++ smoke/smoke.o -o smoke/smoke
+          OBF_OUT="$(./smoke/smoke)"
+
+          ./install/bin/clang++ -std=c++17 -O2 smoke/smoke.cpp -o smoke/smoke_plain
+          PLAIN_OUT="$(./smoke/smoke_plain)"
+
+          if [[ "$OBF_OUT" != "$PLAIN_OUT" ]]; then
+            echo "Output mismatch: obfuscated=$OBF_OUT vs baseline=$PLAIN_OUT" >&2
+            exit 1
+          fi
+          echo "Smoke output verified: $OBF_OUT"
+
+          if ! objdump -d smoke/smoke.o | grep -Eq 'jmpq?[[:space:]]+\*'; then
+            echo "Disassembly gate failed: no indirect 'jmp *' found in smoke.o" >&2
+            exit 1
+          fi
+          echo "Disassembly gate passed (found 'jmp *')."
+
+      - name: Package toolchain archive
+        run: |
+          ARCHIVE="arkari-llvm-${ARKARI_VERSION}-linux-x64.tar.gz"
+          tar -czf "$ARCHIVE" -C install .
+          ls -lh "$ARCHIVE"
+          tar -tzvf "$ARCHIVE" ./bin/clang ./bin/clang++
+
+      - name: Upload Linux x64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: arkari-llvm-${{ env.ARKARI_VERSION }}-linux-x64
+          path: arkari-llvm-${{ env.ARKARI_VERSION }}-linux-x64.tar.gz
+          if-no-files-found: error
+
+  build-linux-aarch64:
+    name: Linux aarch64 (ubuntu-22.04-arm / glibc 2.35)
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 300
+    steps:
+      - name: Check and reclaim disk space
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build python3 binutils
+          g++ --version
+          cmake --version
+          ninja --version
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure Arkari (minimal Clang)
+        run: |
+          cmake -S llvm -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PWD/install" \
+            -DLLVM_ENABLE_PROJECTS=clang \
+            -DLLVM_TARGETS_TO_BUILD=AArch64 \
+            -DLLVM_PARALLEL_LINK_JOBS=1 \
+            -DLLVM_INCLUDE_TESTS=OFF \
+            -DLLVM_INCLUDE_BENCHMARKS=OFF \
+            -DLLVM_INCLUDE_EXAMPLES=OFF \
+            -DLLVM_INCLUDE_DOCS=OFF \
+            -DLLVM_ENABLE_ZLIB=OFF \
+            -DLLVM_ENABLE_ZSTD=OFF \
+            -DLLVM_ENABLE_LIBXML2=OFF \
+            -DCLANG_ENABLE_ARCMT=OFF \
+            -DCLANG_ENABLE_STATIC_ANALYZER=OFF
+
+      - name: Build and install clang
+        run: |
+          cmake --build build --target install-clang install-clang-resource-headers
+
+      - name: Verify symlinks and run obfuscation smoke test
+        run: |
+          ls -la install/bin/clang*
+          test -L install/bin/clang
+          test -L install/bin/clang++
+          ./install/bin/clang++ --version
+
+          mkdir -p smoke
+          cat <<'EOF' > smoke/smoke.cpp
+          #include <cstdint>
+          #include <iostream>
+
+          __attribute__((noinline)) int helper(int x, int mode) {
+            int acc = 0x1357;
+            for (int i = 0; i < 16; ++i) {
+              if (((x + i) ^ mode) & 1) {
+                acc += (x * 3 + i) ^ 0x42;
+              } else {
+                acc -= (i * 5 + mode);
+              }
+            }
+            return acc;
+          }
+
+          __attribute__((noinline)) int compute(int n) {
+            int total = 0;
+            for (int i = 0; i < n; ++i) {
+              switch (i % 3) {
+                case 0: total += helper(i, 1); break;
+                case 1: total ^= helper(i + 2, 2); break;
+                default: total += helper(i + 4, 3); break;
+              }
+            }
+            return total;
+          }
+
+          int main() {
+            volatile int n = 8;
+            int result = compute(n);
+            std::cout << result << "\n";
+            return result == 0 ? 1 : 0;
+          }
+          EOF
+
+          OBF_FLAGS=(
+            -mllvm -irobf
+            -mllvm -irobf-cff
+            -mllvm -irobf-indbr
+            -mllvm -irobf-icall
+            -mllvm -irobf-indgv
+            -mllvm -irobf-cie
+          )
+
+          ./install/bin/clang++ -std=c++17 -O2 "${OBF_FLAGS[@]}" -c smoke/smoke.cpp -o smoke/smoke.o
+          ./install/bin/clang++ smoke/smoke.o -o smoke/smoke
+          OBF_OUT="$(./smoke/smoke)"
+
+          ./install/bin/clang++ -std=c++17 -O2 smoke/smoke.cpp -o smoke/smoke_plain
+          PLAIN_OUT="$(./smoke/smoke_plain)"
+
+          if [[ "$OBF_OUT" != "$PLAIN_OUT" ]]; then
+            echo "Output mismatch: obfuscated=$OBF_OUT vs baseline=$PLAIN_OUT" >&2
+            exit 1
+          fi
+          echo "Smoke output verified: $OBF_OUT"
+
+          if ! objdump -d smoke/smoke.o | grep -Eq '\bbr[[:space:]]+x[0-9]+'; then
+            echo "Disassembly gate failed: no indirect 'br x<n>' found in smoke.o" >&2
+            exit 1
+          fi
+          echo "Disassembly gate passed (found 'br x<n>')."
+
+      - name: Package toolchain archive
+        run: |
+          ARCHIVE="arkari-llvm-${ARKARI_VERSION}-linux-aarch64.tar.gz"
+          tar -czf "$ARCHIVE" -C install .
+          ls -lh "$ARCHIVE"
+          tar -tzvf "$ARCHIVE" ./bin/clang ./bin/clang++
+
+      - name: Upload Linux aarch64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: arkari-llvm-${{ env.ARKARI_VERSION }}-linux-aarch64
+          path: arkari-llvm-${{ env.ARKARI_VERSION }}-linux-aarch64.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish checksums and release
+    needs: [build-windows-x64, build-linux-x64, build-linux-aarch64]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          ls -lh
+          sha256sum *.zip *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload combined release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: arkari-llvm-${{ env.ARKARI_VERSION }}-all
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Create or update GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/arkari-llvm-${{ env.ARKARI_VERSION }}-win-x64.zip
+            dist/arkari-llvm-${{ env.ARKARI_VERSION }}-linux-x64.tar.gz
+            dist/arkari-llvm-${{ env.ARKARI_VERSION }}-linux-aarch64.tar.gz
+            dist/SHA256SUMS.txt
+          generate_release_notes: true

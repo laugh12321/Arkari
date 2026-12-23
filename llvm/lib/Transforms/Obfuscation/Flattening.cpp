@@ -19,6 +19,9 @@
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Transforms/Obfuscation/ObfuscationOptions.h"
 
+#include <memory>
+#include <vector>
+
 #define DEBUG_TYPE "flattening"
 
 using namespace std;
@@ -75,7 +78,7 @@ bool Flattening::flatten(Function *f, const ObfOpt& opt) {
   // END OF SCRAMBLER
 
   // Lower switch
-  FunctionPass *lower = createLegacyLowerSwitchPass();
+  std::unique_ptr<FunctionPass> lower(createLegacyLowerSwitchPass());
   lower->runOnFunction(*f);
 
   // Save all original BB
@@ -281,14 +284,14 @@ bool Flattening::flatten(Function *f, const ObfOpt& opt) {
       Constant *X, *Y;
       X = ConstantExpr::getSub(Zero, numCaseTrue);
       Y = ConstantExpr::getSub(Zero, numCaseFalse);
-      Value *newNumCaseTrue = BinaryOperator::Create(Instruction::Sub, MySecret, X, "", i->getTerminator());
-      Value *newNumCaseFalse = BinaryOperator::Create(Instruction::Sub, MySecret, Y, "", i->getTerminator());
+      Value *newNumCaseTrue = BinaryOperator::Create(Instruction::Sub, MySecret, X, "", i->getTerminator()->getIterator());
+      Value *newNumCaseFalse = BinaryOperator::Create(Instruction::Sub, MySecret, Y, "", i->getTerminator()->getIterator());
 
       // Create a SelectInst
       BranchInst *br = cast<BranchInst>(i->getTerminator());
       SelectInst *sel =
           SelectInst::Create(br->getCondition(), newNumCaseTrue, newNumCaseFalse, "",
-                             i->getTerminator());
+                             i->getTerminator()->getIterator());
 
       // Erase terminator
       i->getTerminator()->eraseFromParent();
@@ -303,7 +306,6 @@ bool Flattening::flatten(Function *f, const ObfOpt& opt) {
   fixStack(f);
 
   lower->runOnFunction(*f);
-  delete(lower);
 
   return true;
 }

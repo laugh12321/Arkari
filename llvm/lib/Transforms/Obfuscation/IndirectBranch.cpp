@@ -9,7 +9,11 @@
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 #include "llvm/IR/Module.h"
 
+#include <algorithm>
+#include <cstdint>
+#include <map>
 #include <random>
+#include <vector>
 
 #define DEBUG_TYPE "indbr"
 
@@ -47,7 +51,7 @@ struct IndirectBranch : public FunctionPass {
       }
     }
 
-    long seed = RandomEngine.get_uint32_t();
+    uint32_t seed = RandomEngine.get_uint32_t();
     std::default_random_engine e(seed);
     std::shuffle(BBTargets.begin(), BBTargets.end(), e);
 

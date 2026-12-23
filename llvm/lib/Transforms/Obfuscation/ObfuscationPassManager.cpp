@@ -6,7 +6,7 @@
 #include "llvm/Transforms/Obfuscation/ObfuscationOptions.h"
 #include "llvm/IR/Module.h"
 
-#include <llvm/Transforms/Obfuscation/MicrosoftRTTIEraser.h>
+#include "llvm/Transforms/Obfuscation/MicrosoftRTTIEraser.h"
 
 
 #define DEBUG_TYPE "ir-obfuscation"
@@ -98,10 +98,11 @@ namespace llvm {
 struct ObfuscationPassManager : public ModulePass {
   static char            ID; // Pass identification
   SmallVector<Pass *, 8> Passes;
+  std::shared_ptr<ObfuscationOptions> Options;
 
   ObfuscationPassManager() : ModulePass(ID) {
     initializeObfuscationPassManagerPass(*PassRegistry::getPassRegistry());
-  };
+  }
 
   StringRef getPassName() const override {
     return "Obfuscation Pass Manager";
@@ -178,8 +179,8 @@ struct ObfuscationPassManager : public ModulePass {
       return false;
     }
 
-    const auto Options(getOptions());
-    unsigned   pointerSize = M.getDataLayout().getTypeAllocSize(
+    Options = getOptions();
+    unsigned pointerSize = M.getDataLayout().getTypeAllocSize(
         PointerType::getUnqual(M.getContext()));
 
     add(llvm::createConstantIntEncryptionPass(Options.get()));

@@ -11,8 +11,8 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/CryptoUtils.h"
 #include "llvm/ADT/SmallString.h"
-#include "llvm/CryptoUtils.h"
 #include "llvm/Transforms/Obfuscation/MicrosoftRTTIEraser.h"
+#include <cstdint>
 
 #define DEBUG_TYPE "ms_rtti_eraser"
 
@@ -89,7 +89,7 @@ public:
 
     SmallString<256> result = rtti;
 
-    for (int i = 4; i < result.size(); ++i) {
+    for (size_t i = 4; i < result.size(); ++i) {
       const char currentChar = result[i];
       if (currentChar == '\0') {
         break;

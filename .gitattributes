@@ -140,3 +140,8 @@ libcxx/include/valarray                     merge=libcxx-reformat
 libcxx/include/variant                      merge=libcxx-reformat
 libcxx/include/vector                       merge=libcxx-reformat
 libcxx/include/version                      merge=libcxx-reformat
+
+# Enforce LF line endings for shell and autoconf scripts across platforms
+*.guess text eol=lf
+*.sub text eol=lf
+*.sh text eol=lf
